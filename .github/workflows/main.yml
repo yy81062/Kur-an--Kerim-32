@@ -1,0 +1,215 @@
+name: Kuran-i Kerim APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    steps:
+      - name: Depoyu al
+        uses: actions/checkout@v6
+
+      - name: Dosyalari kontrol et
+        run: |
+          REQ="index.html tecvit.json voice_clips.json fetch_data.py make_timings.py make_reciter.py get_ezan.py make_icons.py patch_manifest.py package.json capacitor.config.json HafizPlayerPlugin.java HafizPlayerService.java AdhanScheduler.java AdhanReceiver.java AdhanService.java AdhanPlugin.java ReminderReceiver.java MainActivity.java hatirlat.mp3 cover.jpg icon_src.png"
+          ZIP=$(find . -maxdepth 4 -type f -iname "*.zip" -not -path "./.git/*" -not -path "./node_modules/*" -not -path "./_zip/*" -printf "%T@ %p\n" | sort -rn | head -n 1 | cut -d' ' -f2-)
+          rm -rf _zip
+          if [ -n "$ZIP" ]; then
+            echo "Zip bulundu, aciliyor: $ZIP"
+            mkdir _zip
+            unzip -oq "$ZIP" -d _zip || echo "::warning::Zip acilamadi: $ZIP"
+          else
+            echo "Zip yok; dosyalar depoda tek tek aranacak."
+          fi
+          MISSING=""
+          for f in $REQ; do
+            base="${f%.*}"
+            ext=".${f##*.}"
+            F=""
+            # 1) zipin icinde ara (zip her zaman en guncel kabul edilir)
+            if [ -d _zip ]; then
+              F=$(find _zip -type f -iname "$f" -not -path "*/__MACOSX/*" | sort | head -n 1)
+              if [ -z "$F" ]; then F=$(find _zip -type f -iname "${base}*${ext}" -not -path "*/__MACOSX/*" | sort | head -n 1); fi
+            fi
+            # 2) depoda ara
+            if [ -z "$F" ] && [ -f "./$f" ]; then F="./$f"; fi
+            if [ -z "$F" ]; then
+              F=$(find . -maxdepth 6 -type f \( -iname "$f" -o -iname "${base}*${ext}" \) -not -path "./.git/*" -not -path "./node_modules/*" -not -path "./www/*" -not -path "./android/*" -not -path "./_zip/*" | sort | head -n 1)
+            fi
+            if [ -n "$F" ]; then
+              if [ "$F" != "./$f" ]; then echo "$f <- $F"; cp -f "$F" "./$f"; fi
+            else
+              MISSING="$MISSING $f"
+            fi
+          done
+          # istege bagli: kendi ezan sesiniz (ezan.mp3) zipte ya da depoda varsa o kullanilir
+          if [ ! -f ezan.mp3 ]; then
+            E=$(find _zip . -maxdepth 6 -type f -iname "ezan*.mp3" -not -path "./www/*" -not -path "./android/*" 2>/dev/null | head -n 1)
+            if [ -n "$E" ]; then cp -f "$E" ezan.mp3; echo "Ezan sesi bulundu: $E"; fi
+          fi
+          echo "--- Depodaki dosyalar ---"
+          find . -maxdepth 3 -type f -not -path "./.git/*" -not -path "./node_modules/*" -not -path "./_zip/*" | sort | head -n 80
+          if [ -n "$MISSING" ]; then
+            for f in $MISSING; do echo "::error::Eksik dosya: $f"; done
+            echo "::error::Zipi veya dosyalari depoya yukleyin: Add file > Upload files"
+            exit 1
+          fi
+          echo "Tum dosyalar tamam."
+
+      - name: Node kur
+        uses: actions/setup-node@v6
+        with:
+          node-version: 20
+
+      - name: Python kur
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Java kur
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Pillow kur
+        run: python3 -m pip install --upgrade pip pillow
+
+      - name: Web dosyalarini hazirla ve Kuran verisini indir
+        run: |
+          mkdir -p www
+          cp -f index.html tecvit.json voice_clips.json cover.jpg www/
+          OWNER=$(echo "${GITHUB_REPOSITORY_OWNER}" | tr 'A-Z' 'a-z')
+          REPO="${GITHUB_REPOSITORY#*/}"
+          echo "{\"voiceBase\":\"\"}" > www/config.json
+          cat www/config.json
+          python3 fetch_data.py
+
+      - name: Onceki varsayilan hafiz seslerini geri yukle
+        uses: actions/cache@v5
+        with:
+          path: www/reciter
+          key: reciter-v1-${{ github.run_id }}
+          restore-keys: |
+            reciter-v1-
+
+      - name: Varsayilan hafiz (Abu Bakr) seslerini APK'ya gom
+        continue-on-error: true
+        timeout-minutes: 65
+        run: python3 make_reciter.py
+
+      - name: Ezan sesini hazirla
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 -m pip install edge-tts
+          python3 get_ezan.py
+          ls -la ezan.mp3 hatirlat.mp3 || true
+
+      - name: Onceki ayet zamanlarini geri yukle
+        uses: actions/cache@v5
+        with:
+          path: .timings_cache
+          key: timings-v1-${{ hashFiles('make_timings.py') }}-${{ github.run_id }}
+          restore-keys: |
+            timings-v1-${{ hashFiles('make_timings.py') }}-
+
+      - name: Islam Subhi ayet zamanlarini uret (sabitleme ve ayet takibi icin)
+        continue-on-error: true
+        timeout-minutes: 50
+        run: python3 make_timings.py
+
+      - name: Android projesini olustur
+        run: |
+          npm install --no-audit --no-fund
+          npm install @capacitor/local-notifications@^6.0.0 --no-audit --no-fund || echo "hatirlatici eklentisi kurulamadi, onsuz devam"
+          rm -rf android
+          npx cap add android
+
+      - name: Uygulama adi duzeltmesi
+        run: |
+          python3 - <<'PY'
+          import re
+          p = "android/app/src/main/res/values/strings.xml"
+          s = open(p, encoding="utf-8").read()
+          name = "Hıfz-ı Kur’an ve Ezan"
+          for k in ("app_name", "title_activity_main"):
+              s = re.sub(r'(<string name="%s">)[^<]*(</string>)' % k, lambda m: m.group(1) + name + m.group(2), s)
+          open(p, "w", encoding="utf-8").write(s)
+          print(s)
+          PY
+
+      - name: Simgeler ve acilis ekrani
+        run: python3 make_icons.py || echo "simge olusturulamadi, varsayilan simge kullanilacak"
+
+      - name: Yerel oynatici ve manifest
+        run: |
+          MA=$(find android/app/src/main/java -name MainActivity.java | head -n 1)
+          D=$(dirname "$MA")
+          echo "Java klasoru: $D"
+          mkdir -p backup
+          cp "$MA" backup/MainActivity.java
+          echo "$D" > backup/dir.txt
+          cp -f HafizPlayerPlugin.java HafizPlayerService.java AdhanScheduler.java AdhanReceiver.java AdhanService.java AdhanPlugin.java ReminderReceiver.java MainActivity.java "$D"/
+          mkdir -p android/app/src/main/res/raw
+          cp -f hatirlat.mp3 android/app/src/main/res/raw/hatirlat.mp3
+          if [ -f ezan.mp3 ]; then cp -f ezan.mp3 android/app/src/main/res/raw/ezan.mp3; else echo "::warning::ezan.mp3 yok; ezan alarmi sessiz kalir"; fi
+          python3 patch_manifest.py
+          cat android/app/src/main/AndroidManifest.xml
+
+      - name: Capacitor senkronla
+        run: npx cap sync android
+
+      - name: APK derle
+        run: |
+          cd android
+          chmod +x gradlew
+          echo "org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g" >> gradle.properties
+          ./gradlew assembleDebug --no-daemon || {
+            echo "::warning::Ezan alarmi ile derleme basarisiz; ezan alarmi olmadan deneniyor"
+            cd ..
+            D=$(cat backup/dir.txt)
+            rm -f "$D"/Adhan*.java "$D"/Reminder*.java
+            cd android
+            ./gradlew assembleDebug --no-daemon || {
+              echo "::warning::Yerel oynaticiyla derleme basarisiz, yedek surum derleniyor"
+              cd ..
+              cp backup/MainActivity.java "$D/MainActivity.java"
+              rm -f "$D"/HafizPlayer*.java "$D"/Adhan*.java "$D"/Reminder*.java
+              cd android
+              ./gradlew assembleDebug --no-daemon
+            }
+          }
+
+      - name: APK dosyasini hazirla
+        run: |
+          APK=$(find android/app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+          echo "Bulunan APK: $APK"
+          cp -f "$APK" Hifz-i-Kuran-ve-Ezan.apk
+
+      - name: Artifacts olarak yukle
+        uses: actions/upload-artifact@v6
+        with:
+          name: Hifz-i-Kuran-ve-Ezan-APK
+          path: Hifz-i-Kuran-ve-Ezan.apk
+          retention-days: 30
+
+      - name: Release olustur (kolay indirme)
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: apk-${{ github.run_number }}
+          name: Hıfz-ı Kur’an ve Ezan ${{ github.run_number }}
+          files: Hifz-i-Kuran-ve-Ezan.apk
